@@ -5,6 +5,7 @@ import torch
 
 from sglang.srt.constants import GPU_MEMORY_TYPE_KV_CACHE
 from sglang.srt.environ import InvariantCheckLevel
+from sglang.srt.hardware_backend.npu.dsv4.ring_layout import ring_req_positions
 from sglang.srt.mem_cache.dsv41_request_window import (
     _SWA_HISTORY_PRESENT,
     RequestWindow,
@@ -99,6 +100,18 @@ class NPUWindowLayout(WindowLayout, frozen=True):
         if self.commit_tags is not self.pos:
             names.append("commit_tags")
         for name in names:
+            getattr(self, name).copy_(getattr(other, name))
+
+
+class NPUVerifyRingLayout(msgspec.Struct, frozen=True):
+    write_loc: torch.Tensor
+    indices: torch.Tensor
+    lengths: torch.Tensor
+    tag_loc: torch.Tensor
+    tag_pos: torch.Tensor
+
+    def copy_(self, other: "NPUVerifyRingLayout") -> None:
+        for name in self.__struct_fields__:
             getattr(self, name).copy_(getattr(other, name))
 
 
@@ -228,13 +241,35 @@ class NPURequestWindow(RequestWindow):
     def activate(self, layout) -> None:
         if self.layout is layout:
             return
-        if layout.size >= self.workspace.shape[0]:
+        if (
+            not isinstance(layout, NPUVerifyRingLayout)
+            and layout.size >= self.workspace.shape[0]
+        ):
             raise RuntimeError(
                 f"request-window workspace too small: {self.workspace.shape[0]} rows "
                 f"for a layout of {layout.size} plus a scratch row"
             )
         self.layout = layout
         self.prepared = None
+
+    def build_verify_ring_layout(self, req, positions, live, window):
+        req, positions = ring_req_positions(req, positions)
+        # Request slot zero belongs to graph padding. Give empty rows a legal
+        # zero-row index and send their writes to the separate sink row.
+        live = live & (req != 0)
+        lengths = torch.where(live, (positions + 1).clamp(max=window), 0)
+        offsets = torch.arange(window, dtype=torch.int64, device=positions.device)
+        logical = (positions + 1 - lengths)[:, None] + offsets
+        indices = self.row_loc(req[:, None], logical)
+        indices = torch.where(offsets < lengths[:, None], indices, self.zero_row)
+        tag_loc = torch.where(live, self.row_loc(req, positions), self.sink_row)
+        return NPUVerifyRingLayout(
+            write_loc=tag_loc.to(torch.int32),
+            indices=indices.to(torch.int32),
+            lengths=lengths.to(torch.int32),
+            tag_loc=tag_loc,
+            tag_pos=torch.where(live, positions, -1),
+        )
 
     def _layout_inputs(self, req, counts, window, graph):
         key = (tuple(counts.tolist()), window)
@@ -429,12 +464,14 @@ class NPURequestWindow(RequestWindow):
         self.tags.fill_(-1)
         # See __init__: float8 rows cannot use fill_ on A5.
         self.state.view(torch.uint8).zero_()
-        if layout.history_src.numel():
+        if not isinstance(layout, NPUVerifyRingLayout) and layout.history_src.numel():
             self.tags[:, layout.history_src.to(torch.int64)] = layout.history_pos
         self.prepared = None
 
     def buffer(self, layer: int) -> torch.Tensor:
         """Copy the layer's history rows into the workspace and return it."""
+        if isinstance(self.layout, NPUVerifyRingLayout):
+            return self.state[layer]
         if self.prepared != layer:
             layout = self.layout
             if layout is None:
@@ -464,6 +501,11 @@ class NPURequestWindow(RequestWindow):
 
     def commit(self, layer: int) -> None:
         layout = self.layout
+        if isinstance(layout, NPUVerifyRingLayout):
+            # KV is already in state. Keep tags current for a later forward
+            # that stages this request through the workspace.
+            self.tags[layer].index_copy_(0, layout.tag_loc, layout.tag_pos)
+            return
         if not isinstance(layout, NPUWindowLayout):
             raise RuntimeError("request-window commit needs a staged layout")
         self._scatter_commit(layer, layout)
@@ -508,7 +550,26 @@ class NPURequestWindowController:
         seq_lens = forward_batch.seq_lens
         return int(seq_lens.max()) if seq_lens.numel() else 1
 
-    def init_forward(self, fm, forward_batch) -> None:
+    def _verify_ring_layout(self, forward_batch, rows: int):
+        loc = forward_batch.out_cache_loc.reshape(-1)[:rows]
+        if loc.numel() < rows:
+            loc = torch.cat([loc, loc.new_zeros(rows - loc.numel())])
+        return self.window.build_verify_ring_layout(
+            forward_batch.req_pool_indices[: forward_batch.batch_size],
+            forward_batch.positions[:rows],
+            loc >= self.page_size,
+            self.sliding_window,
+        )
+
+    def _bind_verify_ring_layout(self, metadata, forward_batch, rows: int) -> None:
+        layout = self._verify_ring_layout(forward_batch, rows)
+        self.window.activate(layout)
+        metadata.request_window_layout = layout
+        metadata.swa_loc = layout.write_loc
+        metadata.dsv41_win_sparse_indices = layout.indices.unsqueeze(1)
+        metadata.dsv41_win_topk_length = layout.lengths.unsqueeze(1)
+
+    def init_forward(self, fm, forward_batch, *, use_verify_ring: bool = False) -> None:
         window = self.window
         window.graph_capture = False
         mode = forward_batch.forward_mode
@@ -525,6 +586,13 @@ class NPURequestWindowController:
         else:
             return
         num_rows = sum(lens_cpu)
+        if (
+            use_verify_ring
+            and num_rows == forward_batch.positions.numel()
+            and self._verify_ring_fits(width)
+        ):
+            self._bind_verify_ring_layout(fm, forward_batch, num_rows)
+            return
         req_cpu = forward_batch.req_pool_indices_cpu
         if req_cpu is None:
             req_cpu = forward_batch.req_pool_indices.cpu()
@@ -564,7 +632,14 @@ class NPURequestWindowController:
             ),
         )
 
-    def init_graph_metadata(self, metadata, forward_batch) -> None:
+    def _verify_ring_fits(self, width: int) -> bool:
+        # Keep the entire committed window while writing a tentative block.
+        # This also covers a subsequent verify after any partial acceptance.
+        return self.window.capacity >= self.sliding_window + width
+
+    def init_graph_metadata(
+        self, metadata, forward_batch, *, use_verify_ring: bool = False
+    ) -> None:
         window = self.window
         window.graph_capture = True
         bs = int(forward_batch.batch_size)
@@ -576,6 +651,9 @@ class NPURequestWindowController:
         else:
             return
         rows = bs * num_draft
+        if use_verify_ring and self._verify_ring_fits(num_draft):
+            self._bind_verify_ring_layout(metadata, forward_batch, rows)
+            return
         raw_bs = bs - int(getattr(forward_batch, "num_padding", 0) or 0)
         live = token_live_rows(forward_batch, rows, raw_bs, self.page_size, self.device)
         layout = window.build_layout(
@@ -620,6 +698,10 @@ class NPURequestWindowController:
         else:
             return
         rows = bs * num_draft
+        if isinstance(layout, NPUVerifyRingLayout):
+            self.window.activate(layout)
+            layout.copy_(self._verify_ring_layout(forward_batch, rows))
+            return
         loc = forward_batch.out_cache_loc.reshape(-1)[:rows]
         if loc.numel() < rows:
             loc = torch.cat([loc, loc.new_zeros(rows - loc.numel())])

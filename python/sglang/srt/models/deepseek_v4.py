@@ -1980,8 +1980,9 @@ class MQALayer(MqaAttentionBase):
             (x.shape[0], qb_out_dim), dtype=torch.bfloat16, device=x.device
         )
         pool = get_token_to_kv_pool()
-        cache = pool.get_swa_buffer(self.layer_id).view(torch.uint8)
+        # Idle SWA writes activate their workspace layout when resolving slots.
         slots = attn_backend.get_swa_out_cache_loc(forward_batch).to(torch.int32)
+        cache = pool.get_swa_buffer(self.layer_id).view(torch.uint8)
         deep_gemm.experimental.v41f_qkv_lora(
             (x_fp8, x_sf),
             self._v41f_qkv_w,

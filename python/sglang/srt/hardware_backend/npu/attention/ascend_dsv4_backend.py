@@ -2969,10 +2969,10 @@ class LowRatioCompressAscendBackendMixin:
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """A5 decode/verify attention through FlashMLA's paged decode API.
 
-        The window side reads the staged request-window buffer (already
-        physical workspace row indices); the compressed side reads the pool
-        through QLI's in-place physicalized indices. Both sides carry one
-        real length per query row.
+        The window side reads physical slots in the staged workspace or the
+        request ring (fixed-width target verify). The compressed side reads
+        the pool through QLI's in-place physicalized indices. Both sides carry
+        one real length per query row.
         """
         from sglang.srt.hardware_backend.npu.attention.dsv41_flashmla_adapter import (
             dsv41_flashmla_decode,
@@ -4909,7 +4909,13 @@ class DeepseekV4AscendAttnBackend(
         # Bind the request-window layout after _init_dsv41_graph_metadata,
         # which allocates its window buffers and would otherwise overwrite it.
         if self.request_window_controller is not None:
-            self.request_window_controller.init_graph_metadata(metadata, forward_batch)
+            self.request_window_controller.init_graph_metadata(
+                metadata,
+                forward_batch,
+                use_verify_ring=(
+                    self.use_dsv41_flashmla and metadata.dsv41_verify_metadata_in_graph
+                ),
+            )
 
         metadata.ori_sparse_indices = None
         metadata.ori_topk_length = None
@@ -6036,7 +6042,16 @@ class DeepseekV4AscendAttnBackend(
             fm.actual_seq_lengths_q_pa_cpu = None
 
         if self.enable_encoder_swa_bounded_replay:
-            self.request_window_controller.init_forward(fm, forward_batch)
+            self.request_window_controller.init_forward(
+                fm,
+                forward_batch,
+                use_verify_ring=(
+                    self.use_dsv41_flashmla
+                    and self._is_dspark_algorithm
+                    and forward_batch.forward_mode.is_target_verify()
+                    and ragged_layout is None
+                ),
+            )
         if ragged_layout is not None:
             fm.actual_seq_lengths_kv = (
                 (
