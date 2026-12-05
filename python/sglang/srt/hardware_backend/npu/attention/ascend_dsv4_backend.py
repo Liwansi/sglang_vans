@@ -4912,8 +4912,12 @@ class DeepseekV4AscendAttnBackend(
             self.request_window_controller.init_graph_metadata(
                 metadata,
                 forward_batch,
-                use_verify_ring=(
-                    self.use_dsv41_flashmla and metadata.dsv41_verify_metadata_in_graph
+                use_direct_ring=(
+                    self.use_dsv41_flashmla
+                    and (
+                        forward_batch.forward_mode.is_decode()
+                        or metadata.dsv41_verify_metadata_in_graph
+                    )
                 ),
             )
 
@@ -6045,11 +6049,16 @@ class DeepseekV4AscendAttnBackend(
             self.request_window_controller.init_forward(
                 fm,
                 forward_batch,
-                use_verify_ring=(
+                use_direct_ring=(
                     self.use_dsv41_flashmla
-                    and self._is_dspark_algorithm
-                    and forward_batch.forward_mode.is_target_verify()
-                    and ragged_layout is None
+                    and (
+                        forward_batch.forward_mode.is_decode()
+                        or (
+                            self._is_dspark_algorithm
+                            and forward_batch.forward_mode.is_target_verify()
+                            and ragged_layout is None
+                        )
+                    )
                 ),
             )
         if ragged_layout is not None:
