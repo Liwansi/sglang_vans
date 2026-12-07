@@ -6573,9 +6573,12 @@ class DeepseekV4AscendAttnBackend(
         and attention into one unbroken graph over fixed exact-tail metadata."""
         if not envs.SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_CAPTURE_ATTENTION.get():
             return False
+        # Paged FlashMLA gathers KV with data-dependent shapes and host scalar
+        # reads, so its attention must remain in the eager break.
         if (
             not self._dsv4_is_v41_model
             or not is_npu_arch35()
+            or self.use_dsv41_flashmla
             or self._is_dspark_algorithm
             or self.request_window is not None
             or self.token_to_kv_pool.layer_transfer_counter is not None

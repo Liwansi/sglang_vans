@@ -3027,6 +3027,57 @@ def _v41_prefill_batch(*, positions, out_cache_loc, req_index=2):
 
 
 class TestV41ExactTailGraph(CustomTestCase):
+    def test_eager_tail_capture_excludes_paged_flashmla(self):
+        """Paged FlashMLA's dynamic KV gather must stay outside tail capture."""
+        backend = _v41_prefill_backend()
+        backend._dsv4_is_v41_model = True
+        backend.request_window = None
+        backend.token_to_kv_pool.layer_transfer_counter = None
+        backend.forward_metadata.late_layer_tail = SimpleNamespace(
+            extend_seq_lens_cpu=[128]
+        )
+        batch = SimpleNamespace(
+            global_late_layer_tail_graph_compatible=True,
+            global_late_layer_exact_single_req=True,
+            global_late_layer_exact_swa_requests=True,
+        )
+        with (
+            dsv4_backend.envs.SGLANG_OPT_DSV4_DECODER_TAIL_GRAPH_CAPTURE_ATTENTION.override(
+                True
+            ),
+            dsv4_backend.envs.SGLANG_NPU_TAIL_GRAPH_EXACT_MIN_ROWS.override(0),
+            dsv4_backend.envs.SGLANG_NPU_TAIL_GRAPH_EXACT_MAX_ROWS.override(0),
+            dsv4_backend.envs.SGLANG_NPU_TAIL_GRAPH_EXACT_MULTI_REQUEST.override(True),
+        ):
+            for ranks, rows in ((1, 128), (8, 128), (8, 256)):
+                backend.forward_metadata.late_layer_tail.extend_seq_lens_cpu = [128] * (
+                    rows // 128
+                )
+                batch.global_late_layer_exact_single_req = rows == 128
+                parallel = SimpleNamespace(
+                    tp_size=ranks,
+                    attn_dp_size=ranks,
+                    moe_ep_size=ranks,
+                    attn_tp_size=1,
+                    attn_cp_size=1,
+                    attn_dcp_size=1,
+                    pp_size=1,
+                )
+                for flashmla in (False, True):
+                    with (
+                        self.subTest(ranks=ranks, rows=rows, flashmla=flashmla),
+                        patch.object(
+                            dsv4_backend, "get_parallel", return_value=parallel
+                        ),
+                    ):
+                        backend.use_dsv41_flashmla = flashmla
+                        self.assertEqual(
+                            backend.can_capture_eager_tail_attention(
+                                batch, dp_rows=[rows] * ranks
+                            ),
+                            not flashmla,
+                        )
+
     def test_replay_reuses_prepared_tail_without_duplicate_dispatch(self):
         for bucket_rows in (2048, 4096):
             with self.subTest(bucket_rows=bucket_rows):
