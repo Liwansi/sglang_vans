@@ -16,6 +16,39 @@ from sglang.test.ci.ci_register import register_npu_ci
 register_npu_ci(est_time=10, suite="extra-a-test-npu")
 
 
+@pytest.mark.parametrize(
+    ("in_capture", "out_of_graph", "should_refresh"),
+    [(True, True, True), (True, False, False), (False, True, True), (False, False, True)],
+)
+def test_graph_bucket_ready_before_first_paged_read(in_capture, out_of_graph, should_refresh):
+    # Index-K pages start with a sentinel. The out-of-graph consumer can run
+    # during warmup, before the first live replay.
+    fm = SimpleNamespace()
+    if out_of_graph:
+        fm.dsv41_verify_metadata_out_of_graph = True
+    calls = []
+    batch = object()
+    backend = SimpleNamespace()
+
+    def stage(key, forward_batch, capture):
+        assert key == 8 and forward_batch is batch and capture is in_capture
+        calls.append("stage")
+        return fm
+
+    def context(forward_batch):
+        assert forward_batch is batch and backend.forward_metadata is fm
+        calls.append("context")
+        return fm
+
+    backend._stage_dsv4_graph_block_tables = stage
+    backend._build_dsv4_graph_replay_ctx = context
+    backend._refresh_dsv4_graph_replay = lambda ctx: calls.append("refresh")
+    DeepseekV4AscendAttnBackend._apply_dsv4_graph_metadata(
+        backend, metadata_key=8, forward_batch=batch, in_capture=in_capture
+    )
+    assert calls == (["stage", "context", "refresh"] if should_refresh else ["stage"])
+
+
 def test_c1_waits_for_verify_pages_before_scoring(monkeypatch):
     calls = []
     topk = object()

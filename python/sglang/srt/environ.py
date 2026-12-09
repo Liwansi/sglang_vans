@@ -1333,6 +1333,8 @@ class Envs:
     # row and a full 32-core Ascend 950; layers that own an indexer keep the
     # two-step path.
     SGLANG_NPU_V41F_QKV_LORA = EnvBool(True)
+    # Pack QKV activation scales and Draft write-slot metadata together.
+    SGLANG_NPU_DSV41_QKV_PACK_MXFP8 = EnvBool(False)
     SGLANG_NPU_DSV41_SPLIT_DSA_PROJECTION = EnvBool(False)
     SGLANG_NPU_DSV41_DECODE_FUSED_SINKHORN = EnvBool(False)
     SGLANG_NPU_DSV41_DECODE_POSTOPS = EnvBool(False)

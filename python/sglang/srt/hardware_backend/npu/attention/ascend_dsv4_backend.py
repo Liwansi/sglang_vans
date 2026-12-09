@@ -6552,7 +6552,12 @@ class DeepseekV4AscendAttnBackend(
             metadata_key, forward_batch, in_capture
         )
         self.graph_mode = True
-        if in_capture:
+        # Out-of-graph Verify has no in-graph producer. Seed the same buffers
+        # as replay before the very first warmup: paged MQA already reads the
+        # Index-K tables then, and their allocation is filled with -1.
+        if in_capture and not getattr(
+            self.forward_metadata, "dsv41_verify_metadata_out_of_graph", False
+        ):
             return
         ctx = self._build_dsv4_graph_replay_ctx(forward_batch)
         self._refresh_dsv4_graph_replay(ctx)

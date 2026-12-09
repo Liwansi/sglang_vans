@@ -1245,8 +1245,19 @@ class DeepseekV4ForCausalLMDSpark(nn.Module):
                     from sglang.srt.hardware_backend.npu.dsv4.dspark_rows import (
                         prepare_positions_and_mask,
                     )
+                    slots = None
+                    if packed_stages and envs.SGLANG_NPU_DSV41_QKV_PACK_MXFP8.get():
+                        write_slots = backend.get_swa_out_cache_loc(forward_batch)
+                        if write_slots.shape == positions.shape:
+                            slots = write_slots
+                    # All packed stages share the same SWA write slots. Convert
+                    # them alongside positions and the router's live-row mask.
+                    pos32, valid, slot32 = prepare_positions_and_mask(positions, bound, slots)
                     index_cache.positions = positions
-                    index_cache.positions_i32, valid = prepare_positions_and_mask(positions, bound)
+                    index_cache.positions_i32 = pos32
+                    if slots is not None:
+                        index_cache.slots = slots
+                        index_cache.slots_i32 = slot32
                     forward_batch._draft_gate_rows = (bound, valid)
                 forward_batch._v41f_qkv_index_cache = index_cache
         if _is_cuda:

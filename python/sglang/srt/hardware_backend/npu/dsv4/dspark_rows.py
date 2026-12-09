@@ -6,21 +6,30 @@ import triton.language as tl
 
 
 @triton.jit
-def _prepare_rows(P, POS32, BOUND, VALID, rows, stride, BLOCK: tl.constexpr):
+def _prepare_rows(
+    P, POS32, BOUND, VALID, SLOTS, SLOT32, rows, pos_stride, slot_stride,
+    WITH_SLOTS: tl.constexpr, BLOCK: tl.constexpr,
+):
     row = tl.program_id(0) * BLOCK + tl.arange(0, BLOCK)
     live = row < rows
-    tl.store(POS32 + row, tl.load(P + row * stride, live, other=0).to(tl.int32), live)
+    tl.store(POS32 + row, tl.load(P + row * pos_stride, live, other=0).to(tl.int32), live)
     tl.store(VALID + row, row < tl.load(BOUND), live)
+    if WITH_SLOTS:
+        slots = tl.load(SLOTS + row * slot_stride, live, other=0).to(tl.int32)
+        tl.store(SLOT32 + row, slots, live)
 
 
-def prepare_positions_and_mask(positions, bound):
+def prepare_positions_and_mask(positions, bound, slots=None):
     rows = positions.numel()
     pos32 = torch.empty(rows, device=positions.device, dtype=torch.int32)
     valid = torch.empty(rows, device=positions.device, dtype=torch.bool)
+    slot32 = torch.empty_like(pos32) if slots is not None else None
     _prepare_rows[(triton.cdiv(rows, 128),)](
-        positions, pos32, bound, valid, rows, positions.stride(0), BLOCK=128
+        positions, pos32, bound, valid, slots, slot32, rows, positions.stride(0),
+        slots.stride(0) if slots is not None else 0,
+        WITH_SLOTS=slots is not None, BLOCK=128,
     )
-    return pos32, valid
+    return pos32, valid, slot32
 
 
 @triton.jit

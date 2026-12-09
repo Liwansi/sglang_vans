@@ -26,6 +26,7 @@ def measured_scheduler(*args, **kwargs):
     launches = 0
     captured = 0
     profiler = None
+    host_timing = None
     run_batch = Scheduler.run_batch
 
     def profile_batch(self, batch, *args, **kwargs):
@@ -50,12 +51,19 @@ def measured_scheduler(*args, **kwargs):
             torch_npu.npu.synchronize()
             p = torch_npu.profiler
             profiler = p.profile(
-                activities=[p.ProfilerActivity.NPU],
+                activities=[p.ProfilerActivity.CPU, p.ProfilerActivity.NPU],
                 on_trace_ready=p.tensorboard_trace_handler(str(output)),
                 experimental_config=p._ExperimentalConfig(profiler_level=p.ProfilerLevel.Level1),
             )
             profiler.start()
-        result = run_batch(self, batch, *args, **kwargs)
+        if host_timing is None:
+            result = run_batch(self, batch, *args, **kwargs)
+        else:
+            from torch.profiler import record_function
+
+            with record_function(f"steady_decode/profile_step_{captured + 1}"):
+                result = run_batch(self, batch, *args, **kwargs)
+            host_timing.profile_steps[batch.forward_iter] = captured + 1
         captured += 1
         if captured == profile_steps:
             torch_npu.npu.synchronize()
@@ -82,13 +90,30 @@ def measured_scheduler(*args, **kwargs):
             samples.append((batch.forward_iter, now, min(lengths), max(lengths)))
         if finishing and len(finished_ids) >= target:
             path = folder / f"rank-{rank}.json"
+            if host_timing is not None and not path.exists():
+                host_timing.write(folder, rank)
             pending = path.with_suffix(".partial")
             pending.write_text(json.dumps(samples))
             pending.replace(path)
             print(f"steady-decode DP{rank}: target_bs={target}, decode_bs_counts={batch_histogram}, eligible={len(samples)}", flush=True)
 
     Scheduler._on_step_processed = observe
-    if profile_steps:
+    if os.environ.get("DSV41_BENCH_HOST_TIMING") == "1":
+        from sglang.benchmark.steady_decode_host_timing import HostTiming
+
+        event_loop = Scheduler.run_event_loop
+
+        def timed_event_loop(self):
+            nonlocal host_timing, run_batch
+            # Backend imports and hooks belong after rank/device init and graph capture.
+            host_timing = HostTiming(Scheduler, target)
+            run_batch = Scheduler.run_batch
+            if profile_steps:
+                Scheduler.run_batch = profile_batch
+            return event_loop(self)
+
+        Scheduler.run_event_loop = timed_event_loop
+    elif profile_steps:
         Scheduler.run_batch = profile_batch
     run_scheduler_process(*args, **kwargs)
 
@@ -184,6 +209,10 @@ def main(argv=None):
     parser.add_argument("--bench-profile-steps", type=int, default=0)
     parser.add_argument("--bench-profile-dp-rank", type=int, default=0)
     parser.add_argument(
+        "--bench-host-timing", action="store_true",
+        help="Write per-DP host timestamps for full decode batches to host-timing-dp<RANK>.csv.",
+    )
+    parser.add_argument(
         "--bench-extra-decode-steps", type=int, default=8,
         help="Extend the per-request output budget by this many full-acceptance steps "
              "to allow DP ranks to reach full batch at different times (default: 8).",
@@ -222,6 +251,7 @@ def main(argv=None):
     os.environ["DSV41_DECODE_BATCH"] = str(args.decode_batch_size_per_dp)
     os.environ["DSV41_BENCH_PROFILE_STEPS"] = str(args.bench_profile_steps)
     os.environ["DSV41_BENCH_PROFILE_RANK"] = str(args.bench_profile_dp_rank)
+    os.environ["DSV41_BENCH_HOST_TIMING"] = "1" if args.bench_host_timing else "0"
     os.environ["DSV41_BENCH_PROFILE_SKIP"] = str(args.warmup_steps + args.measure_steps + 1)
     os.environ["SGLANG_BLOCK_NONZERO_RANK_CHILDREN"] = "0"
     Engine.run_scheduler_process_func = staticmethod(measured_scheduler)

@@ -2056,12 +2056,6 @@ class MQALayer(MqaAttentionBase):
         self._v41f_qb_w = (qb_w.detach().contiguous(), qb_scale)
         self._v41f_index_q_dim = index_q_dim
         self._v41f_cos_sin = _shared_cos_sin_table(self.rope_kwargs, qkv_w.device)
-        if self._use_split_dsa:
-            # DeepGEMM consumes the BF16 head projection directly. Folding the
-            # power-of-two attention scale avoids a scalar multiply per replay.
-            self._dsa_head_weight = (
-                self.indexer.weights_proj.weight.detach() * self.indexer.head_weight_scale
-            ).contiguous()
         self.use_v41f_qkv_lora = True
         # A5 FlashMLA decode can take the raw q_b and fuse Q-RoPE + attention +
         # O-RoPE + the output FP8 cast. It only pays off when the fused WV+O
@@ -2074,6 +2068,12 @@ class MQALayer(MqaAttentionBase):
             and self.head_dim == 512
             and self.n_local_groups == 8
         )
+        if self._use_split_dsa:
+            # DeepGEMM consumes the BF16 head projection directly. Folding the
+            # power-of-two attention scale avoids a scalar multiply per replay.
+            self._dsa_head_weight = (
+                self.indexer.weights_proj.weight.detach() * self.indexer.head_weight_scale
+            ).contiguous()
         self.attn_mqa._v41f_fused_flashmla = fused_flashmla
         self.attn_mqa._v41f_cos_sin = self._v41f_cos_sin
         self.attn_mqa._v41f_n_wv_group = self.n_local_groups
@@ -2105,6 +2105,7 @@ class MQALayer(MqaAttentionBase):
         import deep_gemm
 
         from sglang.srt.hardware_backend.npu.dsv4.mxfp8_handoff import (
+            SCALE_ALG_CEIL,
             fallback_scale_alg,
             take,
         )
@@ -2114,6 +2115,25 @@ class MQALayer(MqaAttentionBase):
         staged = take(x, routed=False)
         if staged is not None:
             x_fp8, x_sf = staged.x_fp8, staged.sf
+        elif (
+            envs.SGLANG_NPU_DSV41_QKV_PACK_MXFP8.get()
+            and fallback_scale_alg() == SCALE_ALG_CEIL
+            and x.dtype == torch.bfloat16
+            and x.is_contiguous()
+            and x.shape[0] > 0
+        ):
+            from tile_kernels.quant import per_token_cast
+
+            # Keep the existing BF16 RMSNorm. Write the same block-32 FP8
+            # values straight into the projection's column-major scale layout.
+            x_fp8, x_sf = per_token_cast(
+                x,
+                fmt="e4m3",
+                num_per_channels=32,
+                round_sf=True,
+                use_packed_ue8m0=True,
+                use_tma_aligned_col_major_sf=True,
+            )
         else:
             x_fp8, x_scale = torch_npu.npu_dynamic_mx_quant(
                 x, dst_type=torch.float8_e4m3fn, scale_alg=fallback_scale_alg()
