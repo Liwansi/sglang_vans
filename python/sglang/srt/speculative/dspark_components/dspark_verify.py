@@ -74,6 +74,14 @@ logger = logging.getLogger(__name__)
 
 _is_npu = is_npu()
 
+
+def _is_stream_capturing() -> bool:
+    # transfer_to_npu does not redirect this query (it is absent from
+    # apis_config.json), so torch.cuda would answer for the absent CUDA stream.
+    if _is_npu:
+        return torch.npu.is_current_stream_capturing()
+    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
 # Draft proposal probs feeding rejection sampling; the data layer is the
 # in-kernel NaN-q guard in reject_sampling.py, so this is signal-only.
 _VERIFY_DRAFT_PROBS = Invariant("dspark.verify.draft_probs", Bucket.GUARD, NotNaN())
@@ -683,15 +691,19 @@ class DsparkVerifyEpilogue:
         self.simulated_correct_len = simulated_correct_len
         self.strided_logits: Optional[torch.Tensor] = None
         self.strided_hidden: Optional[torch.Tensor] = None
-        self._static_step_state: Optional[tuple[int, bool, Optional[int]]] = None
+        self._static_step_state: Optional[tuple[int, bool]] = None
         # Set when a captured static epilogue recorded the engram history commit.
         self.folds_engram_commit = False
         # A captured static epilogue also computes the accepted tokens' logprobs /
         # top-logprobs, so the eager log_softmax + gather + topk after the verify
-        # replay leaves the host path. Only all-greedy batches without logit
-        # adjustments or a watermark and with one top-k for every request are
-        # captured; everything else stays eager.
-        self._logprob_top_k: Optional[int] = None
+        # replay leaves the host path. The verify graph is captured at startup,
+        # before any request has told us its top-k, so this k is fixed here by
+        # env and every capture records it; a step asking for a different k (or a
+        # non-greedy / logit-adjusted / watermarked batch) stays eager.
+        _logprob_capture_k = envs.SGLANG_NPU_DSV41_VERIFY_LOGPROB_GRAPH.get()
+        self._logprob_top_k: Optional[int] = (
+            _logprob_capture_k if _logprob_capture_k >= 0 else None
+        )
         self._logprob_buf: Optional[torch.Tensor] = None
         self._logprob_top_bufs: dict[int, tuple[torch.Tensor, torch.Tensor]] = {}
         self._captured_logprob_k: dict[int, int] = {}
@@ -736,15 +748,8 @@ class DsparkVerifyEpilogue:
                 self.verify_lens_buf[bs:].zero_()
         self.inject_gate_buf.fill_(1 if armed else 0)
 
-    def begin_static_step(
-        self,
-        bs: int,
-        armed: bool,
-        *,
-        logprob_top_k: Optional[int] = None,
-    ) -> None:
-        self._logprob_top_k = logprob_top_k
-        state = (bs, armed, logprob_top_k)
+    def begin_static_step(self, bs: int, armed: bool) -> None:
+        state = (bs, armed)
         if self._static_step_state == state:
             return
         self.verify_lens_buf[:bs].fill_(self.stride)
@@ -774,9 +779,7 @@ class DsparkVerifyEpilogue:
             out_cache_loc=forward_batch.out_cache_loc,
             positions=forward_batch.positions,
         )
-        capturing = (
-            torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
-        )
+        capturing = _is_stream_capturing()
         if capturing:
             self.static_io[bs] = io
         committed_engram = self.run_static(
@@ -968,11 +971,7 @@ class DsparkVerifyEpilogue:
         rows = bs * self.stride
         val_buf[:rows].copy_(val)
         idx_buf[:rows].copy_(idx)
-        if (
-            self._logprob_scratch is None
-            and torch.cuda.is_available()
-            and torch.cuda.is_current_stream_capturing()
-        ):
+        if self._logprob_scratch is None and _is_stream_capturing():
             self._logprob_scratch = (logprobs, val, idx)
 
     def publish_logprobs(

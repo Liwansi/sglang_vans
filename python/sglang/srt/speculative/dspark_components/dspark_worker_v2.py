@@ -1270,12 +1270,13 @@ class DSparkWorkerV2(BaseSpecWorker):
                     ),
                 )
         # The static verify epilogue can compute the accepted tokens' logprobs
-        # inside the verify graph. Only the chain layout, an all-greedy unadjusted
-        # batch, no watermark, one top-k for every request and no token-id logprobs
-        # match compute_spec_logprobs' fast path; anything else stays eager.
-        # This must not require the draft proposal to fold: the verify graph is
-        # captured on its first step, often before the proposal's folded flag is
-        # set, and the static epilogue's greedy accept runs in the graph anyway.
+        # inside the verify graph, but that graph is captured at startup with a
+        # fixed top-k (SGLANG_NPU_DSV41_VERIFY_LOGPROB_GRAPH), before this batch
+        # exists. This check only decides whether this step may consume the
+        # captured buffers: the chain layout, an all-greedy unadjusted batch, no
+        # watermark, the captured top-k for every request and no token-id
+        # logprobs match compute_spec_logprobs' fast path; anything else stays
+        # eager. It must not require the draft proposal to fold.
         logprob_top_k = None
         if (
             not run_compact
@@ -1337,9 +1338,7 @@ class DSparkWorkerV2(BaseSpecWorker):
                     self._verify_epilogue is not None
                     and self._verify_planner.mode_value == "static"
                 ):
-                    self._verify_epilogue.begin_static_step(
-                        bs, fold_eligible, logprob_top_k=logprob_top_k
-                    )
+                    self._verify_epilogue.begin_static_step(bs, fold_eligible)
                 target_verify = self._verify_executor.run_non_compact(
                     batch=batch,
                     draft_input=draft_input,

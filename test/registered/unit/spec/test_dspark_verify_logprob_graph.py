@@ -68,13 +68,17 @@ def test_publish_requires_a_captured_batch_size_and_matching_top_k():
     assert epi.publish_logprobs(out, bs + 1, k) is False
 
 
-def test_begin_static_step_carries_the_logprob_spec():
+def test_capture_top_k_is_fixed_at_construction(monkeypatch):
+    # The verify graph is captured at startup, so the tail's k cannot come from
+    # the step; it is fixed when the epilogue is built.
+    monkeypatch.setenv("SGLANG_NPU_DSV41_VERIFY_LOGPROB_GRAPH", "5")
     epi = _epilogue()
-    epi.begin_static_step(2, True, logprob_top_k=5)
     assert epi._logprob_top_k == 5
-    # Same state keeps the spec.
-    epi.begin_static_step(2, True, logprob_top_k=5)
+    epi.begin_static_step(2, True)
     assert epi._logprob_top_k == 5
-    # A step without logprobs clears it.
-    epi.begin_static_step(2, True, logprob_top_k=None)
+
+
+def test_negative_capture_top_k_disables_the_tail(monkeypatch):
+    monkeypatch.setenv("SGLANG_NPU_DSV41_VERIFY_LOGPROB_GRAPH", "-1")
+    epi = _epilogue()
     assert epi._logprob_top_k is None
