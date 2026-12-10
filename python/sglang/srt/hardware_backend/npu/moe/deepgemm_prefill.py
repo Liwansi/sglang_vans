@@ -92,7 +92,14 @@ def get_deepgemm_ascend() -> ModuleType:
     if (
         not callable(symm_buffer)
         or symm_buffer is not getattr(inference, "SymmBuffer", None)
-        or not callable(getattr(deep_gemm, "transform_weights_for_mega_moe", None))
+        or any(
+            not callable(getattr(inference, name, None))
+            for name in (
+                "_interleave_weights",
+                "_reshape_weights",
+                "_scale_fp4_weight_sf",
+            )
+        )
         or not callable(getattr(deep_gemm, "fp8_fp4_mega_moe", None))
     ):
         raise RuntimeError("The installed DeepGEMM lacks the Ascend MegaMoE API")
@@ -141,6 +148,57 @@ def has_deepgemm_mega_gate() -> bool:
     return True
 
 
+def _pack_deepgemm_weights_nz(l1_weights, l2_weights):
+    """Keep MegaMoE's tiling/scale ABI, using CANN for physical NZ packing."""
+    import torch_npu
+    from sglang.srt.hardware_backend.npu.utils import NPUACLFormat
+
+    get_deepgemm_ascend()
+    from deep_gemm.mega import inference
+
+    dtype = l1_weights[0].dtype
+    if dtype not in (torch.int8, torch.float8_e4m3fn):
+        raise ValueError("MegaMoE requires packed FP4 or FP8 weights")
+    is_fp4 = dtype == torch.int8
+    for weight, scale in (l1_weights, l2_weights):
+        if (
+            weight.dtype != dtype
+            or weight.ndim not in (2, 3)
+            or scale.dtype != torch.int16
+            or weight.shape[:-1] != scale.shape[:-1]
+            or weight.device != scale.device
+            or weight.size(-1) * (2 if is_fp4 else 1) != scale.size(-1) * 64
+        ):
+            raise ValueError("Invalid MegaMoE weight or paired E8M0 scale layout")
+
+    def pack(pair, reshape):
+        weight, scale = pair
+        weight = reshape(weight)
+        scale = reshape(scale).transpose(-1, -2).contiguous()
+        # Each BLOCK_N tile is an independent NZ matrix. Casting the original
+        # [E,N,K/2] directly would lose both N tiling and gate/up interleaving.
+        # FP4 needs K32 = 16 packed bytes; FP8 needs K32 = 32 bytes.
+        if weight.size(-2) % 16:
+            raise ValueError("MegaMoE NZ tiles must be aligned to 16 rows")
+        kwargs = {"customize_dtype": torch.float8_e4m3fn}
+        if is_fp4:
+            kwargs["input_dtype"] = torch_npu.float4_e2m1fn_x2
+            # The kernel expands FP4 with a /64 factor; retain the vendor's
+            # matching +6 exponent compensation, including its NaN handling.
+            scale = inference._scale_fp4_weight_sf(scale)
+        weight = torch_npu.npu_format_cast(
+            weight, int(NPUACLFormat.ACL_FORMAT_FRACTAL_NZ), **kwargs
+        )
+        # Preserve the NZ descriptor. MegaMoE consumes the physical data_ptr
+        # with the logical tiled shape; do not convert this tensor back to ND.
+        return weight, scale
+
+    return (
+        pack(l1_weights, inference._interleave_weights),
+        pack(l2_weights, inference._reshape_weights),
+    )
+
+
 def prepare_deepgemm_prefill_weights(layer: torch.nn.Module, *, up_first: bool) -> None:
     """Pack checkpoint bytes directly, without retaining a second weight layout."""
     if up_first:
@@ -168,9 +226,7 @@ def prepare_deepgemm_prefill_weights(layer: torch.nn.Module, *, up_first: bool) 
             scale.detach().contiguous().view(torch.int16),
         )
 
-    l1, l2 = get_deepgemm_ascend().transform_weights_for_mega_moe(
-        as_vendor_pair(gate_up), as_vendor_pair(down)
-    )
+    l1, l2 = _pack_deepgemm_weights_nz(as_vendor_pair(gate_up), as_vendor_pair(down))
     for original, packed in ((gate_up, l1), (down, l2)):
         for param, tensor in zip(original, packed, strict=True):
             param.data = tensor
@@ -215,7 +271,7 @@ def pack_shared_weights(shared, routed_post_scale: float) -> PackedSharedExpert:
             scales.transpose(0, 1).contiguous().view(torch.int16).reshape(n, k // 64),
         )
 
-    gate_up, down = get_deepgemm_ascend().transform_weights_for_mega_moe(
+    gate_up, down = _pack_deepgemm_weights_nz(
         pair(shared.gate_up_proj), pair(shared.down_proj)
     )
     return PackedSharedExpert(gate_up, down, routed_post_scale)

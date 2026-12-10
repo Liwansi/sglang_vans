@@ -20,6 +20,19 @@ python -m pip install --no-build-isolation .
 
 `late-weight-dense.patch` provides the routed numerics used by the comparison. The second command selects the shared-expert changes from the archived vendor patch. Existing builds with the routed patch already applied can start from that command and rebuild.
 
+SGLang packs routed FP4 and shared FP8 weights with
+`torch_npu.npu_format_cast(..., 29, customize_dtype=torch.float8_e4m3fn)`.
+FP4 additionally specifies `input_dtype=torch_npu.float4_e2m1fn_x2`; this
+reorders packed FP4 bytes without converting the weights to FP8. The pinned
+vendor's gate/up interleaving, N tiling, scale transpose and FP4 scale
+compensation are retained. This requires a torch-npu/CANN build supporting
+these format-cast arguments on Ascend 950. Validate physical byte parity with
+the vendor packer after changing that build:
+
+```bash
+python test/manual/ascend/test_deepgemm_weight_nz.py
+```
+
 ## Prefill
 
 Add these arguments to your DeepSeek V4.1 Flash PD Prefill worker command. Use one Ascend 950 node with eight NPUs, eager Prefill and static expert placement. Leave PP, CP, speculative decoding, role switching, EPLB, single-batch overlap and two-batch overlap at their defaults.

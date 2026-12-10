@@ -16,6 +16,7 @@ from sglang.srt.hardware_backend.npu.moe.config import (
 from sglang.srt.hardware_backend.npu.moe.mega_moe import run_mega_moe
 from sglang.srt.layers.moe.token_dispatcher.ascend_ops import _MegaMoEState
 from sglang.test.ci.ci_register import register_cpu_ci
+from sglang.test.test_utils import CustomTestCase
 
 register_cpu_ci(est_time=3, suite="base-a-test-cpu")
 
@@ -33,7 +34,7 @@ def _checkpoint_layer():
     return layer
 
 
-class TestDeepGemmPrefill(unittest.TestCase):
+class TestDeepGemmPrefill(CustomTestCase):
     def test_shared_expert_fusion_is_default_on_prefill_and_opt_in_on_decode(self):
         modes = (
             ("deepgemm", "low_latency", False, True),
@@ -121,9 +122,10 @@ class TestDeepGemmPrefill(unittest.TestCase):
         shared = SimpleNamespace(
             gate_up_proj=linear(128, 64), down_proj=linear(64, 128)
         )
-        provider = SimpleNamespace(transform_weights_for_mega_moe=lambda *pairs: pairs)
         with patch.object(
-            deepgemm_prefill, "get_deepgemm_ascend", return_value=provider
+            deepgemm_prefill,
+            "_pack_deepgemm_weights_nz",
+            side_effect=lambda *pairs: pairs,
         ):
             packed = deepgemm_prefill.pack_shared_weights(shared, 1.75)
             self.assertEqual(packed.routed_post_scale, 1.75)
@@ -239,8 +241,8 @@ class TestDeepGemmPrefill(unittest.TestCase):
 
         with patch.object(
             deepgemm_prefill,
-            "get_deepgemm_ascend",
-            return_value=SimpleNamespace(transform_weights_for_mega_moe=pack),
+            "_pack_deepgemm_weights_nz",
+            side_effect=pack,
         ):
             deepgemm_prefill.prepare_deepgemm_prefill_weights(layer, up_first=False)
             self.assertIs(layer.w13_weight, old_weight)
